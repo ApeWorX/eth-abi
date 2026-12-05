@@ -74,12 +74,11 @@ encoding.  You can encode values in this format like so:
     b'\x00\x0009'
 
     >>> # encode_packed for multiple ABI types
-    >>> encode_packed(['int8[]', 'uint32'], ([1, 2, 3, 4], 12345))
-    b'\x01\x02\x03\x04\x00\x0009'
+    >>> encode_packed(['int8[]', 'uint32'], ([-1], 12345)).hex()
+    'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff00003039'
 
-    >>> # encode_packed for a tuple with `uint8[]` and `uint32` types
-    >>> encode_packed(['(int8[],uint32)'], [([1, 2, 3, 4], 12345)])
-    b'\x01\x02\x03\x04\x00\x0009'
+As in Solidity's ``abi.encodePacked``, each array element is padded to 32 bytes
+and the array length is omitted.
 
 
 More information about this encoding format is available at

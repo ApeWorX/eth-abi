@@ -7,6 +7,7 @@ from collections.abc import (
 )
 from typing import (
     Any,
+    cast,
 )
 
 from eth_typing import (
@@ -461,9 +462,41 @@ class AddressDecoder(Fixed32ByteSizeDecoder):
             return HexAddress(HexStr("0x" + value.hex()))
         return to_normalized_address(value)
 
+    def decode(self, stream: ContextFramesBytesIO) -> str:
+        if (
+            type(self) is not AddressDecoder
+            or type(stream) is not ContextFramesBytesIO
+            or self.__dict__
+            or self.data_byte_size != 32
+            or self.value_bit_size != 160
+            or self.is_big_endian is not True
+            or "read" in stream.__dict__
+            or ContextFramesBytesIO.read is not io.BytesIO.read
+            or AddressDecoder.read_data_from_stream is not _DEFAULT_ADDRESS_READ
+            or AddressDecoder._get_value_byte_size is not _DEFAULT_ADDRESS_SIZE
+            or self.decoder_fn is not _DEFAULT_ADDRESS_DECODER
+            or AddressDecoder.split_data_and_padding is not _DEFAULT_ADDRESS_SPLIT
+            or AddressDecoder.validate_padding_bytes is not _DEFAULT_ADDRESS_PADDING
+        ):
+            return cast(str, super().decode(stream))
+
+        raw: bytes = self.read_data_from_stream(stream)
+        padding = raw[:12]
+        value = "0x" + raw[12:].hex()
+        if padding != b"\x00" * 12:
+            self.validate_padding_bytes(value, padding)
+        return value
+
     @parse_type_str("address")
     def from_type_str(cls, abi_type, registry):
         return cls()
+
+
+_DEFAULT_ADDRESS_READ = AddressDecoder.read_data_from_stream
+_DEFAULT_ADDRESS_SIZE = AddressDecoder._get_value_byte_size
+_DEFAULT_ADDRESS_DECODER = AddressDecoder.decoder_fn
+_DEFAULT_ADDRESS_SPLIT = AddressDecoder.split_data_and_padding
+_DEFAULT_ADDRESS_PADDING = AddressDecoder.validate_padding_bytes
 
 
 #

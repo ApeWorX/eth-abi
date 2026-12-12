@@ -1,0 +1,1 @@
+Speed up encoding of built-in tuples and arrays by validating their elements during encoding.

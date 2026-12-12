@@ -229,7 +229,12 @@ class TupleDecoder(BaseDecoder):
 
     @to_tuple
     def decode(self, stream: ContextFramesBytesIO) -> Generator[Any, None, None]:
-        self.validate_pointers(stream)
+        if (
+            type(self) is not TupleDecoder
+            or self.is_dynamic is not False
+            or not _can_skip_pointer_validation(self, stream)
+        ):
+            self.validate_pointers(stream)
         for decoder in self.decoders:
             yield decoder(stream)
 
@@ -682,3 +687,81 @@ class StringDecoder(ByteStringDecoder):
     @staticmethod
     def decoder_fn(data, handle_string_errors="strict"):
         return data.decode("utf-8", errors=handle_string_errors)
+
+
+_DEFAULT_TUPLE_DECODE = TupleDecoder.decode
+_DEFAULT_TUPLE_VALIDATE = TupleDecoder.validate_pointers
+_DEFAULT_ARRAY_DECODE = SizedArrayDecoder.decode
+_DEFAULT_ARRAY_VALIDATE = SizedArrayDecoder.validate_pointers
+_DEFAULT_CALL = BaseDecoder.__call__
+_SCALAR_OPTIONS = frozenset({"value_bit_size", "data_byte_size"})
+_TUPLE_OPTIONS = frozenset({"decoders", "is_dynamic", "strict"})
+_ARRAY_OPTIONS = frozenset({"item_decoder", "array_size", "is_dynamic", "strict"})
+_STREAM_OPTIONS = frozenset({"_frames", "_total_offset"})
+_STATIC_DECODERS = {
+    cls: (
+        cls.decode,
+        cls.decoder_fn,
+        cls.read_data_from_stream,
+        cls.split_data_and_padding,
+        cls.validate_padding_bytes,
+        cls._get_value_byte_size,
+    )
+    for cls in (
+        UnsignedIntegerDecoder,
+        SignedIntegerDecoder,
+        BooleanDecoder,
+        AddressDecoder,
+        BytesDecoder,
+    )
+}
+
+
+def _is_static_decoder(decoder: Any) -> bool:
+    cls = type(decoder)
+    if type(cls) is not abc.ABCMeta or cls.__call__ is not _DEFAULT_CALL:
+        return False
+    if cls is TupleDecoder:
+        return (
+            cls.decode is _DEFAULT_TUPLE_DECODE
+            and cls.validate_pointers is _DEFAULT_TUPLE_VALIDATE
+            and decoder.__dict__.keys() <= _TUPLE_OPTIONS
+            and type(decoder.decoders) is tuple
+            and all(map(_is_static_decoder, decoder.decoders))
+        )
+    if cls is SizedArrayDecoder:
+        return (
+            cls.decode is _DEFAULT_ARRAY_DECODE
+            and cls.validate_pointers is _DEFAULT_ARRAY_VALIDATE
+            and decoder.__dict__.keys() <= _ARRAY_OPTIONS
+            and type(decoder.array_size) is int
+            and _is_static_decoder(decoder.item_decoder)
+        )
+    methods = _STATIC_DECODERS.get(cls)
+    if methods is None or not decoder.__dict__.keys() <= _SCALAR_OPTIONS:
+        return False
+    decode, convert, read, split, validate, size = methods
+    return (
+        cls.decode is decode
+        and cls.decoder_fn is convert
+        and cls.read_data_from_stream is read
+        and cls.split_data_and_padding is split
+        and cls.validate_padding_bytes is validate
+        and cls._get_value_byte_size is size
+    )
+
+
+def _can_skip_pointer_validation(
+    decoder: TupleDecoder, stream: ContextFramesBytesIO
+) -> bool:
+    return (
+        type(decoder.decoders) is tuple
+        and bool(decoder.decoders)
+        and type(stream) is ContextFramesBytesIO
+        and stream.__dict__.keys() <= _STREAM_OPTIONS
+        and ContextFramesBytesIO.getbuffer is io.BytesIO.getbuffer
+        and ContextFramesBytesIO.read is io.BytesIO.read
+        and ContextFramesBytesIO.seek is io.BytesIO.seek
+        and ContextFramesBytesIO.tell is io.BytesIO.tell
+        and _is_static_decoder(decoder)
+    )

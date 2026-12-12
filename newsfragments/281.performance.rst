@@ -1,1 +1,1 @@
-Speed up encoding and decoding of Ethereum addresses, including addresses in tuples and arrays.
+Speed up encoding and decoding of Ethereum addresses, including addresses in tuples and arrays, and decoding of static tuples containing integers, addresses, booleans and fixed-size bytes.

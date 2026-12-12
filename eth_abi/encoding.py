@@ -29,6 +29,7 @@ from eth_abi.base import (
     parse_type_str,
 )
 from eth_abi.exceptions import (
+    EncodingError,
     EncodingTypeError,
     IllegalValue,
     ValueOutOfBounds,
@@ -50,6 +51,31 @@ from eth_abi.utils.padding import (
 from eth_abi.utils.string import (
     abbr,
 )
+
+_DEFAULT_IS_INTEGER = is_integer
+_DEFAULT_IS_LIST_LIKE = is_list_like
+_DEFAULT_IS_ADDRESS = is_address
+_DEFAULT_IS_BOOLEAN = is_boolean
+_DEFAULT_IS_BYTES = is_bytes
+_DEFAULT_IS_TEXT = is_text
+
+
+def _is_valid_type(checker: Callable[..., Any], value: Any) -> Any:
+    if checker is _DEFAULT_IS_INTEGER and type(value) is int:
+        return True
+    # Drop our reference even if the checker raises, so a temporary checker is
+    # released at the same point as with the previous inline call.
+    try:
+        return checker(value)
+    finally:
+        del checker
+
+
+def _is_list_like(value: Any) -> bool:
+    return (
+        is_list_like is _DEFAULT_IS_LIST_LIKE
+        and (type(value) is list or type(value) is tuple)
+    ) or is_list_like(value)
 
 
 class BaseEncoder(BaseCoder, metaclass=abc.ABCMeta):
@@ -93,14 +119,40 @@ class BaseEncoder(BaseCoder, metaclass=abc.ABCMeta):
     def __call__(self, value: Any) -> bytes:
         return self.encode(value)
 
+    def _encode_once(self, value: Any) -> bytes:
+        if type(value) not in (int, str, bytes, bool, bytearray):
+            raise _UseStandardEncoding
+        if not vars(self).keys() <= _SCALAR_OPTIONS:
+            raise _UseStandardEncoding
+        if (
+            type(self) in (UnsignedIntegerEncoder, SignedIntegerEncoder)
+            and type(self).type_check_fn is not _DEFAULT_IS_INTEGER
+        ):
+            raise _UseStandardEncoding
+        return self.encode(value)
+
+
+class _UseStandardEncoding(Exception):
+    pass
+
 
 class TupleEncoder(BaseEncoder):
-    encoders = None
+    encoders: list[BaseEncoder] | tuple[BaseEncoder, ...] | None = None
+    _single_pass = False
 
-    def __init__(self, **kwargs):
+    def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
 
         self.is_dynamic = any(getattr(e, "is_dynamic", False) for e in self.encoders)
+        if type(self) is not TupleEncoder:
+            return
+        self._single_pass = (
+            type(self.encoders) in (list, tuple)
+            and vars(self).keys() <= {"encoders", "is_dynamic"}
+            and all(_is_builtin_encoder(e) for e in self.encoders)
+        )
+        if self._single_pass:
+            self._fields = tuple(self.encoders)
 
     def validate(self):
         super().validate()
@@ -109,7 +161,7 @@ class TupleEncoder(BaseEncoder):
             raise ValueError("`encoders` may not be none")
 
     def validate_value(self, value):
-        if not is_list_like(value):
+        if not _is_list_like(value):
             self.invalidate_value(
                 value,
                 msg="must be list-like object such as array or tuple",
@@ -129,18 +181,40 @@ class TupleEncoder(BaseEncoder):
             except AttributeError:
                 encoder(item)
 
-    def encode(self, values):
+    def encode(self, values: Any) -> bytes:
+        if (
+            type(self) is TupleEncoder
+            and self._single_pass
+            and is_list_like is _DEFAULT_IS_LIST_LIKE
+            and is_address is _DEFAULT_IS_ADDRESS
+            and is_boolean is _DEFAULT_IS_BOOLEAN
+            and is_bytes is _DEFAULT_IS_BYTES
+            and is_text is _DEFAULT_IS_TEXT
+        ):
+            try:
+                return self._encode_once(values)
+            except (EncodingError, _UseStandardEncoding, UnicodeEncodeError):
+                pass
+
         self.validate_value(values)
 
         raw_head_chunks = []
         tail_chunks = []
+        is_static = True
         for value, encoder in zip(values, self.encoders, strict=False):
             if getattr(encoder, "is_dynamic", False):
+                is_static = False
                 raw_head_chunks.append(None)
                 tail_chunks.append(encoder(value))
             else:
                 raw_head_chunks.append(encoder(value))
                 tail_chunks.append(b"")
+
+        # Static tuples already consist entirely of their encoded head.  Keep
+        # the general path for custom byte-like results, whose length methods
+        # may have behavior beyond reporting the size of a bytes object.
+        if is_static and all(type(chunk) is bytes for chunk in raw_head_chunks):
+            return b"".join(raw_head_chunks)
 
         head_length = sum(32 if item is None else len(item) for item in raw_head_chunks)
         tail_offsets = (0,) + tuple(accumulate(map(len, tail_chunks[:-1])))
@@ -151,6 +225,35 @@ class TupleEncoder(BaseEncoder):
 
         encoded_value = b"".join(head_chunks + tuple(tail_chunks))
         return encoded_value
+
+    def _encode_once(self, values: Any) -> bytes:
+        if type(values) is not tuple and type(values) is not list:
+            raise _UseStandardEncoding
+        if not vars(self).keys() <= _TUPLE_OPTIONS:
+            raise _UseStandardEncoding
+        if type(self.encoders) is not tuple and type(self.encoders) is not list:
+            raise _UseStandardEncoding
+        if len(values) != len(self._fields) or len(self.encoders) != len(self._fields):
+            raise _UseStandardEncoding
+
+        chunks = []
+        dynamic_indices = []
+        for encoder, field, value in zip(
+            self.encoders, self._fields, values, strict=True
+        ):
+            if encoder is not field:
+                raise _UseStandardEncoding
+            if encoder.is_dynamic:
+                dynamic_indices.append(len(chunks))
+            chunks.append(encoder._encode_once(value))
+        if dynamic_indices:
+            tails = [chunks[i] for i in dynamic_indices]
+            offset = 32 * len(tails) + sum(map(len, chunks)) - sum(map(len, tails))
+            for i, tail in zip(dynamic_indices, tails, strict=True):
+                chunks[i] = encode_uint_256(offset)
+                offset += len(tail)
+            chunks.extend(tails)
+        return b"".join(chunks)
 
     @parse_tuple_type_str
     def from_type_str(cls, abi_type, registry):
@@ -254,7 +357,7 @@ class NumberEncoder(Fixed32ByteSizeEncoder):
     def validate_value(self, value):
         if self.type_check_fn is None:
             raise AssertionError("`type_check_fn` is None")
-        if not self.type_check_fn(value):
+        if not _is_valid_type(self.type_check_fn, value):
             self.invalidate_value(value)
 
         illegal_value = self.illegal_value_fn is not None and self.illegal_value_fn(
@@ -580,7 +683,7 @@ class BaseArrayEncoder(BaseEncoder):
             raise ValueError("`item_encoder` may not be none")
 
     def validate_value(self, value):
-        if not is_list_like(value):
+        if not _is_list_like(value):
             self.invalidate_value(
                 value,
                 msg="must be list-like such as array or tuple",
@@ -596,7 +699,29 @@ class BaseArrayEncoder(BaseEncoder):
         if item_encoder is None:
             raise AssertionError("`item_encoder` is None")
         tail_chunks = tuple(item_encoder(i) for i in value)
+        return BaseArrayEncoder._join_elements(value, item_encoder, tail_chunks)
 
+    def _encode_once(self, value: Any) -> bytes:
+        if type(value) is not tuple and type(value) is not list:
+            raise _UseStandardEncoding
+        if not vars(self).keys() <= _ARRAY_OPTIONS:
+            raise _UseStandardEncoding
+        if type(self) is SizedArrayEncoder and len(value) != self.array_size:
+            raise _UseStandardEncoding
+
+        item_encoder = self.item_encoder
+        if not _is_builtin_encoder(item_encoder):
+            raise _UseStandardEncoding
+        tail_chunks = tuple(map(item_encoder._encode_once, value))
+        elements = BaseArrayEncoder._join_elements(value, item_encoder, tail_chunks)
+        if type(self) is DynamicArrayEncoder:
+            return encode_uint_256(len(value)) + elements
+        return elements
+
+    @staticmethod
+    def _join_elements(
+        value: Any, item_encoder: BaseEncoder, tail_chunks: tuple[bytes, ...]
+    ) -> bytes:
         items_are_dynamic = getattr(item_encoder, "is_dynamic", False)
         if not items_are_dynamic or len(value) == 0:
             return b"".join(tail_chunks)
@@ -697,3 +822,27 @@ class DynamicArrayEncoder(BaseArrayEncoder):
         encoded_value = encoded_size + encoded_elements
 
         return encoded_value
+
+
+_TUPLE_OPTIONS = frozenset({"encoders", "is_dynamic", "_single_pass", "_fields"})
+_ARRAY_OPTIONS = frozenset({"item_encoder", "array_size", "is_dynamic"})
+_SCALAR_OPTIONS = frozenset({"value_bit_size", "data_byte_size"})
+_SCALAR_ENCODERS = (
+    UnsignedIntegerEncoder,
+    SignedIntegerEncoder,
+    BooleanEncoder,
+    AddressEncoder,
+    BytesEncoder,
+    ByteStringEncoder,
+    TextStringEncoder,
+)
+
+
+def _is_builtin_encoder(encoder: Any) -> bool:
+    if type(encoder) is TupleEncoder:
+        return encoder._single_pass
+    if type(encoder) in (SizedArrayEncoder, DynamicArrayEncoder):
+        return vars(encoder).keys() <= _ARRAY_OPTIONS and _is_builtin_encoder(
+            encoder.item_encoder
+        )
+    return type(encoder) in _SCALAR_ENCODERS and vars(encoder).keys() <= _SCALAR_OPTIONS

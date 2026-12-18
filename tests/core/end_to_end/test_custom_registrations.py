@@ -1,6 +1,7 @@
-from eth_abi import (
-    decode,
-    encode,
+import pytest
+
+from eth_abi.codec import (
+    ABICodec,
 )
 from eth_abi.decoding import (
     BaseDecoder,
@@ -13,7 +14,7 @@ from eth_abi.exceptions import (
     EncodingError,
 )
 from eth_abi.registry import (
-    registry,
+    registry as default_registry,
 )
 
 NULL_ENCODING = b"\x00" * 32
@@ -66,42 +67,43 @@ class DecodeNull(BaseDecoder):
         return None
 
 
-def test_register_and_use_callables():
+@pytest.fixture
+def registry():
+    return default_registry.copy()
+
+
+def test_register_and_use_callables(registry):
     registry.register("null", encode_null, decode_null)
+    codec = ABICodec(registry)
 
-    try:
-        assert encode(["null"], [None]) == NULL_ENCODING
+    assert codec.encode(["null"], [None]) == NULL_ENCODING
 
-        (decoded_null_data,) = decode(["null"], NULL_ENCODING)
-        assert decoded_null_data is None
+    (decoded_null_data,) = codec.decode(["null"], NULL_ENCODING)
+    assert decoded_null_data is None
 
-        encoded_tuple = encode(["(int,null)"], [(1, None)])
-        assert encoded_tuple == b"\x00" * 31 + b"\x01" + NULL_ENCODING
+    encoded_tuple = codec.encode(["(int,null)"], [(1, None)])
+    assert encoded_tuple == b"\x00" * 31 + b"\x01" + NULL_ENCODING
 
-        (decoded_tuple,) = decode(["(int,null)"], encoded_tuple)
-        assert decoded_tuple == (1, None)
-    finally:
-        registry.unregister("null")
+    (decoded_tuple,) = codec.decode(["(int,null)"], encoded_tuple)
+    assert decoded_tuple == (1, None)
 
 
-def test_register_and_use_coder_classes():
+def test_register_and_use_coder_classes(registry):
     registry.register(
         lambda x: x.startswith("null"),
         EncodeNull,
         DecodeNull,
         label="null",
     )
+    codec = ABICodec(registry)
 
-    try:
-        assert encode(["null2"], [None]) == NULL_ENCODING * 2
+    assert codec.encode(["null2"], [None]) == NULL_ENCODING * 2
 
-        (decoded_null_data,) = decode(["null2"], NULL_ENCODING * 2)
-        assert decoded_null_data is None
+    (decoded_null_data,) = codec.decode(["null2"], NULL_ENCODING * 2)
+    assert decoded_null_data is None
 
-        encoded_tuple = encode(["(int,null2)"], [(1, None)])
-        assert encoded_tuple == b"\x00" * 31 + b"\x01" + NULL_ENCODING * 2
+    encoded_tuple = codec.encode(["(int,null2)"], [(1, None)])
+    assert encoded_tuple == b"\x00" * 31 + b"\x01" + NULL_ENCODING * 2
 
-        (decoded_tuple,) = decode(["(int,null2)"], encoded_tuple)
-        assert decoded_tuple == (1, None)
-    finally:
-        registry.unregister("null")
+    (decoded_tuple,) = codec.decode(["(int,null2)"], encoded_tuple)
+    assert decoded_tuple == (1, None)

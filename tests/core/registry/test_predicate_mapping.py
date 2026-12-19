@@ -133,3 +133,15 @@ def test_copying_copies_internal_mappings_but_not_predicates_or_values(
         # Values for 'foo' can be found in both mappings
         assert x.find("foo") == "foo value"
         assert y.find("foo") == "foo value"
+
+
+def test_removing_labeled_predicate_by_equality_clears_label(mapping):
+    from eth_abi.registry import Equals
+
+    mapping.add(Equals("foo"), "val1", label="lbl")
+    # Remove with a distinct but equal Predicate instance
+    mapping.remove(Equals("foo"))
+
+    # Label must also be removed so re-adding with the same label succeeds
+    mapping.add(Equals("foo"), "val2", label="lbl")
+    assert mapping.find("foo") == "val2"
